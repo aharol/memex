@@ -1,0 +1,76 @@
+[project]
+name = "memex"
+version = "0.1.0"
+description = "Personal knowledge retrieval over markdown corpora — Cognee + FalkorDB + MCP server for Claude Code and Codex"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+
+authors = [
+  { name = "Art Harol" }
+]
+
+# Dependencies for the local management scripts (init_db.py, seed.py).
+# The MCP server itself runs in Docker (cognee/cognee-mcp:latest), so it
+# pins its own version inside the container.
+#
+# fastembed provides local 384-dim embeddings (BAAI/bge-small-en-v1.5),
+# avoiding any embeddings-API dependency. It's installed alongside cognee
+# so the corpus driver can run ingestion without an OPENAI_API_KEY.
+dependencies = [
+  "cognee>=1.0.7",
+  "cognee-community-hybrid-adapter-falkor>=0.3.0",
+  "fastembed>=0.4.0",
+  "python-dotenv>=1.0.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.28.0"]
+build-backend = "hatchling.build"
+
+# Tell hatchling this is not a package — just skip package discovery.
+[tool.hatch.build.targets.wheel]
+packages = []
+
+# -------------------------
+# Hatch env + aliases
+# -------------------------
+# Quick Start Commands:
+#   hatch run start      — Bring up the stack (FalkorDB + memex MCP)
+#   hatch run stop       — Stop the stack (data preserved)
+#   hatch run status     — Show service status
+#   hatch run logs       — Tail the MCP server logs
+#   hatch run init-db    — Initialise Cognee database (first time only)
+#
+# Service lifecycle is owned by docker-compose.yml. Hatch tasks are thin
+# wrappers around `docker compose` for typing convenience; you can also
+# call `docker compose up -d`, etc. directly without hatch.
+
+[tool.hatch.envs.default]
+# Reuse the .venv created by `uv venv` rather than letting hatch manage its
+# own. Hatch's pip-based installer cannot resolve some Cognee community
+# adapters that uv resolves cleanly; pointing hatch at a stable .venv we
+# populated with `uv pip install` sidesteps the issue and also avoids the
+# auto-managed-Python breakage observed when the underlying uv Python moves.
+#
+# Bootstrap the venv once with:
+#   uv venv .venv --python 3.11
+#   uv pip install 'cognee>=1.0.7' 'cognee-community-hybrid-adapter-falkor>=0.3.0' 'fastembed>=0.4.0' 'python-dotenv>=1.0.0'
+#
+# After that, `hatch run <task>` uses .venv directly. Re-running uv pip
+# install is the way to bump deps; hatch will not touch them.
+type = "virtual"
+path = ".venv"
+python = "3.11"
+skip-install = true
+
+[tool.hatch.envs.default.scripts]
+# Service lifecycle (docker compose owns the actual work)
+start = "docker compose up -d"
+stop = "docker compose down"
+status = "docker compose ps"
+logs = "docker compose logs -f memex-mcp"
+falkor-logs = "docker compose logs -f falkordb"
+
+# One-time database init (run once after the first `start`)
+init-db = "python scripts/init_db.py"

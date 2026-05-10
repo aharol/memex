@@ -1,0 +1,42 @@
+# memex MCP server image
+#
+# We build our own image instead of using cognee/cognee-mcp:latest because
+# that image (as of May 2026) ships Cognee 0.5.0 — incompatible with the
+# 1.0.x schema we ingest with. This image installs cognee-mcp 0.5.4+ from
+# PyPI, which transitively pins cognee >=1.0.0,<2.0.0.
+#
+# Storage backend is FalkorDB (graph + vector in one server, accessed via
+# cognee-community-hybrid-adapter-falkor). The adapter sends node
+# properties as a dict-typed query parameter, which FalkorDB v4.18.4 does
+# not accept; the docker-compose ENTRYPOINT loads scripts/_falkor_patch.py
+# before cognee-mcp's main, monkey-patching falkordb-py to inline dict
+# params as Cypher map literals at the wire boundary.
+
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Build deps for tokenizers / pydantic-core / fastembed wheels that may
+# need to compile on uncommon architectures (mostly a no-op on amd64 /
+# arm64 since wheels are usually available, but harmless).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install \
+        'cognee-mcp>=0.5.4' \
+        'cognee-community-hybrid-adapter-falkor>=0.3.0' \
+        'fastembed>=0.4.0' \
+        'python-dotenv>=1.0.0'
+
+EXPOSE 8000
+
+# The entrypoint that loads the dict-param patch and the FalkorDB adapter
+# registration before cognee-mcp's main is defined in docker-compose.yml
+# (which has access to /workspace/scripts/_falkor_patch.py via the bind
+# mount). Local `docker run` invocations without that mount can still use
+# the default entry script below — they just won't have the patch loaded.
+ENTRYPOINT ["cognee-mcp"]
+CMD ["--transport", "http", "--host", "0.0.0.0", "--port", "8000", "--path", "/mcp", "--no-migration"]

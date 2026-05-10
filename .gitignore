@@ -1,0 +1,29 @@
+# OS-specific clutter
+.DS_Store
+__MACOSX/
+Thumbs.db
+ehthumbs.db
+
+# Python virtualenvs
+.venv/
+venv/
+.env/
+.env
+.python-version
+
+# Cognee local storage (knowledge graph data)
+.cognee/
+
+# Tooling caches
+__pycache__/
+*.pyc
+.mypy_cache/
+.pytest_cache/
+
+# Hatch
+.hatch/
+
+# Editor / agent workspace metadata
+.claude/
+.vscode/
+.idea/

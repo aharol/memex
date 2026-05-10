@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Ambit Systems Pty Ltd. All rights reserved.
+# Licensed under Apache 2.0. See LICENSE for terms.
+
+"""memex shell CLI.
+
+A non-chat interface to the memex MCP server: add notes, search the
+memory, check service status, run a bulk seed from disk. Useful for
+shell pipelines, cron jobs, and quick interactive use without firing up
+an agent.
+
+Usage:
+    memex add "<text>" [--dataset <name>] [--wait]
+    memex search "<query>" [--mode chunks|chunks_lexical|summaries|graph_completion] [--top-k N]
+    memex status
+    memex seed <path/to/memex.toml> [--reindex]
+
+The CLI talks to the local MCP server at $MEMEX_MCP_URL (default
+http://localhost:1945/mcp). Bring the stack up with `docker compose up
+-d` before using.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+MCP_URL = os.environ.get("MEMEX_MCP_URL", "http://localhost:1945/mcp")
+MEMEX_ROOT = Path(__file__).resolve().parent.parent
+
+
+# ----------------------------- MCP client --------------------------------- #
+
+
+class MCPClient:
+    """Minimal MCP HTTP/SSE client, stdlib-only."""
+
+    def __init__(self, url: str = MCP_URL) -> None:
+        self.url = url
+        self.session_id: str | None = None
+
+    def _request(self, payload: dict, *, expect_reply: bool = True, timeout: int = 60) -> dict:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.session_id:
+            headers["MCP-Session-ID"] = self.session_id
+        req = urllib.request.Request(
+            self.url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("MCP-Session-ID")
+                if sid:
+                    self.session_id = sid
+                body = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.URLError as e:
+            raise SystemExit(f"FATAL: memex MCP unreachable at {self.url}: {e}")
+        if not expect_reply:
+            return {}
+        return self._parse_sse(body)
+
+    @staticmethod
+    def _parse_sse(body: str) -> dict:
+        # Server-sent events; the JSON-RPC reply rides in a "data: {...}"
+        # line. Fall back to plain JSON if there's no SSE wrapping.
+        m = re.search(r"data:\s*(\{.*?\})\s*(?:\n|$)", body, re.S)
+        chunk = m.group(1) if m else body.strip()
+        if not chunk:
+            return {}
+        try:
+            return json.loads(chunk)
+        except json.JSONDecodeError:
+            return {"raw": body}
+
+    def initialize(self) -> dict:
+        result = self._request({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "memex-cli", "version": "0.1.0"},
+            },
+        })
+        # The "initialized" notification is required before tool calls.
+        self._request({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                      expect_reply=False)
+        return result
+
+    def call_tool(self, name: str, arguments: dict[str, Any], *, timeout: int = 120) -> dict:
+        return self._request({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }, timeout=timeout)
+
+
+def _tool_text(result: dict) -> str:
+    """Pull the human-readable text out of an MCP tool_call result."""
+    content = result.get("result", {}).get("content", [])
+    if not content:
+        return json.dumps(result, indent=2)[:1000]
+    return "\n".join(c.get("text", "") for c in content if c.get("type") == "text" or "text" in c)
+
+
+# ----------------------------- Subcommands -------------------------------- #
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    client = MCPClient()
+    client.initialize()
+    print(f"adding to memex (dataset={args.dataset})...", file=sys.stderr)
+    result = client.call_tool("cognify", {
+        "data": args.text,
+        "dataset_name": args.dataset,
+    })
+    print(_tool_text(result))
+    if args.wait:
+        return _wait_for_cognify(client, args.dataset)
+    return 0
+
+
+def _wait_for_cognify(client: MCPClient, dataset: str, *, timeout: int = 1800) -> int:
+    """Poll cognify_status until DATASET_PROCESSING_COMPLETED or timeout."""
+    start = time.time()
+    while time.time() - start < timeout:
+        result = client.call_tool("cognify_status", {"dataset_name": dataset})
+        txt = _tool_text(result)
+        if "COMPLETED" in txt or "complete" in txt.lower():
+            print(f"✓ cognify complete (dataset={dataset})")
+            return 0
+        if "FAILED" in txt or "failed" in txt.lower():
+            print(f"✗ cognify failed: {txt}", file=sys.stderr)
+            return 2
+        time.sleep(3)
+    print(f"✗ cognify timed out after {timeout}s", file=sys.stderr)
+    return 1
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    client = MCPClient()
+    client.initialize()
+    search_type_map = {
+        "chunks": "CHUNKS",
+        "chunks_lexical": "CHUNKS_LEXICAL",
+        "summaries": "SUMMARIES",
+        "graph_completion": "GRAPH_COMPLETION",
+    }
+    arguments: dict[str, Any] = {
+        "search_query": args.query,
+        "search_type": search_type_map[args.mode],
+        "top_k": args.top_k,
+    }
+    if args.dataset:
+        arguments["datasets"] = args.dataset
+    result = client.call_tool("search", arguments)
+    text = _tool_text(result)
+    if not text.strip():
+        print("(no results)")
+        return 0
+    print(text)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    client = MCPClient()
+    try:
+        client.initialize()
+    except SystemExit as e:
+        print(str(e))
+        return 1
+    print(f"memex: up at {client.url}")
+    if args.verbose:
+        result = client.call_tool("list_data", {})
+        text = _tool_text(result)
+        print(text[:2000])
+    return 0
+
+
+def cmd_seed(args: argparse.Namespace) -> int:
+    """Bulk-load a memex.toml's worth of files.
+
+    Runs scripts/seed.py inside an ephemeral container while the MCP
+    server is paused, so the two processes don't race for the Cognee
+    SQLite metadata file.
+    """
+    config_path = Path(args.config).expanduser().resolve()
+    if not config_path.exists():
+        print(f"FATAL: memex.toml not found at {config_path}", file=sys.stderr)
+        return 1
+    try:
+        rel = config_path.relative_to(MEMEX_ROOT)
+    except ValueError:
+        print("FATAL: memex.toml must live inside the memex repository so the "
+              "container can read it via /workspace.", file=sys.stderr)
+        return 1
+    container_config = f"/workspace/{rel}"
+
+    print("→ stopping memex-mcp so cognee SQLite is single-writer...", file=sys.stderr)
+    subprocess.run(["docker", "compose", "stop", "memex-mcp"],
+                   cwd=MEMEX_ROOT, check=True)
+    try:
+        cmd = [
+            "docker", "compose", "run", "--rm",
+            "--entrypoint", "python",
+            "memex-mcp",
+            "/workspace/scripts/seed.py",
+            "reindex" if args.reindex else "ingest",
+            "--config", container_config,
+        ]
+        print(f"→ running {' '.join(cmd[-5:])}", file=sys.stderr)
+        rc = subprocess.run(cmd, cwd=MEMEX_ROOT).returncode
+    finally:
+        print("→ restarting memex-mcp...", file=sys.stderr)
+        subprocess.run(["docker", "compose", "start", "memex-mcp"],
+                       cwd=MEMEX_ROOT, check=False)
+    return rc
+
+
+# -------------------------------- CLI ------------------------------------- #
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="memex",
+                                     description="memex agent-memory CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_add = sub.add_parser("add", help="Write a note into memex memory")
+    p_add.add_argument("text", help="The text to remember")
+    p_add.add_argument("--dataset", default="default",
+                       help="Logical dataset (default: 'default')")
+    p_add.add_argument("--wait", action="store_true",
+                       help="Block until cognify finishes processing")
+    p_add.set_defaults(func=cmd_add)
+
+    p_search = sub.add_parser("search", help="Search memex memory")
+    p_search.add_argument("query")
+    p_search.add_argument("--mode", default="chunks",
+                          choices=["chunks", "chunks_lexical", "summaries",
+                                   "graph_completion"])
+    p_search.add_argument("--top-k", type=int, default=5)
+    p_search.add_argument("--dataset", default=None,
+                          help="Restrict to a specific dataset")
+    p_search.set_defaults(func=cmd_search)
+
+    p_status = sub.add_parser("status", help="Check whether memex is up")
+    p_status.add_argument("-v", "--verbose", action="store_true",
+                          help="Also list datasets")
+    p_status.set_defaults(func=cmd_status)
+
+    p_seed = sub.add_parser("seed",
+                            help="Bulk-load files declared by a memex.toml")
+    p_seed.add_argument("config",
+                        help="Path to a memex.toml (inside the memex repo)")
+    p_seed.add_argument("--reindex", action="store_true",
+                        help="Prune the existing memory before seeding")
+    p_seed.set_defaults(func=cmd_seed)
+
+    args = parser.parse_args(argv)
+    return args.func(args) or 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,30 @@
+[project]
+name = "memex-example-ambit-labs-book"
+version = "0.1.0"
+description = "Reference seed source: the Ambit doctrine book as a memex bulk-seed example"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+
+# This subproject is a thin wrapper over the parent memex seed CLI. Its
+# purpose is to provide subproject-scoped commands (`hatch run ingest`,
+# etc.) that read this directory's memex.toml.
+dependencies = []
+
+[build-system]
+requires = ["hatchling>=1.28.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = []
+
+[tool.hatch.envs.default]
+skip-install = true
+python = "3.11"
+
+[tool.hatch.envs.default.scripts]
+# Subproject commands. Each delegates to the parent memex seed driver
+# with this directory's memex.toml as the seed config.
+ingest = "python ../../../scripts/seed.py ingest --config ./memex.toml"
+reindex = "python ../../../scripts/seed.py reindex --config ./memex.toml"
+query = "python ../../../scripts/seed.py query --config ./memex.toml"
+status = "python ../../../scripts/seed.py status --config ./memex.toml"

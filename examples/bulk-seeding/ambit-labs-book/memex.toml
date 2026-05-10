@@ -1,0 +1,63 @@
+# memex seed configuration
+#
+# This file describes one bulk-seeding source — a pile of files that
+# `scripts/seed.py ingest` loads into memex's persistent memory in a
+# single pass. After seeding, the memory is queried through MCP from any
+# agent; this file is not used at query time.
+#
+# Multiple seed sources can sit alongside each other under
+# memex/examples/bulk-seeding/, each with its own memex.toml.
+
+[seed]
+name = "ambit-labs-book"
+description = "Example seed source: the Ambit doctrine book — 29 chapters in 7 parts plus appendices A–H."
+
+# Absolute path to the seed source's root. The path lives outside this
+# repo so the source files are never bundled into the public memex
+# package. The example below points at the author's private manuscript;
+# replace it with a directory on your own machine when you fork this
+# example as a template.
+root = "~/Workspace/your-knowledge-base"
+
+# Glob patterns relative to `root` describing what to seed.
+include = [
+  "**/*.md",
+]
+
+# Glob patterns relative to `root` to exclude.
+exclude = [
+  "**/.*",                 # dotfiles
+  "BOOK_BUILD_METADATA.json",
+  "spine/**",              # teaching evaluator, not doctrine prose
+]
+
+[chunking]
+# Cognee defaults are reasonable for prose. Override here if the source
+# has unusual structure that needs custom boundaries.
+strategy = "h2_section"
+max_tokens = 1024
+
+[ontology]
+# A short list of canonical terms that should be reified as graph entities
+# during cognification. memex passes these to Cognee as ontology hints.
+canonical_terms = [
+  "Authority",
+  "Delegation",
+  "Admissibility",
+  "Evidence",
+  "Receipt",
+  "Canonical action",
+  "Composition closure",
+  "Trust root",
+  "Witness closure",
+  "Conformant policy",
+]
+
+# Banned terms that should trigger a vocabulary alert if encountered.
+# Mirrors the discipline in book/glossary.md.
+banned_terms = [
+  "agentic",
+  "agentic systems",
+  "agentic AI",
+  "AI agent governance",
+]

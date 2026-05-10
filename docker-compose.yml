@@ -1,0 +1,132 @@
+# memex — service stack
+#
+# Two services:
+#   falkordb   — graph + vector store (FalkorDB community edition, pinned
+#                to v4.18.4 — the :edge build has a tighter Cypher parser
+#                that breaks the falkordb-py 1.6.1 client's parameter
+#                prefix syntax).
+#   memex-mcp  — Cognee MCP server, exposes the graph at
+#                http://localhost:1945/mcp (port 1945 is a homage to
+#                Vannevar Bush's 1945 essay; chosen to be memorable and
+#                well clear of common dev-machine ports).
+#
+# Ollama runs natively on the host (so it can use Metal / CUDA), reached
+# from the MCP container at host.docker.internal:11434.
+#
+# A monkey-patch in scripts/_falkor_patch.py rewrites dict-valued query
+# parameters as inline Cypher map literals before they hit the wire, since
+# FalkorDB v4.18.4 does not accept maps as parameter values. The patch is
+# loaded by both the container entrypoint and the host scripts
+# (scripts/seed.py, scripts/init_db.py) before cognee is imported.
+#
+# Lifecycle:
+#   docker compose up -d     # bring everything up
+#   docker compose down      # stop everything (data preserved)
+#   docker compose down -v   # stop everything AND wipe the FalkorDB volume
+
+services:
+  falkordb:
+    # Stable pin. The :edge build pushed 2026-05-10 tightened the Cypher
+    # parser in a way that's incompatible with falkordb-py 1.6.1's
+    # parameter prefix serialisation ("CYPHER `name`=value ..."). Stable
+    # v4.18.4 still accepts it.
+    image: falkordb/falkordb:v4.18.4
+    container_name: memex-falkordb
+    restart: unless-stopped
+    networks:
+      - memex-net
+    ports:
+      - "6379:6379"     # Redis / Cypher
+      - "3000:3000"     # FalkorDB Browser
+    volumes:
+      - falkor-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  memex-mcp:
+    # Built locally from Dockerfile.mcp because cognee/cognee-mcp:latest on
+    # Docker Hub ships Cognee 0.5.0 — incompatible with the 1.0.x schema
+    # we ingest with. See Dockerfile.mcp for the rationale.
+    build:
+      context: .
+      dockerfile: Dockerfile.mcp
+    image: memex/cognee-mcp:local
+    container_name: memex-mcp
+    restart: unless-stopped
+    depends_on:
+      falkordb:
+        condition: service_healthy
+    networks:
+      - memex-net
+    ports:
+      - "1945:8000"   # host port 1945 → container port 8000
+    env_file:
+      - .env
+    environment:
+      # Container-side overrides for the FalkorDB endpoint — point at the
+      # other container by service name, not localhost (which inside the
+      # container would resolve to itself).
+      VECTOR_DB_URL: falkordb
+      GRAPH_DATABASE_URL: falkordb
+      # Container-side overrides. .env keeps host-friendly defaults so that
+      # scripts/seed.py / init_db.py running on the host with cognee
+      # in-process also work. The container overrides those endpoints to
+      # talk to the host Ollama via host.docker.internal, and to put
+      # Cognee's storage under /workspace/.cognee (the bind-mounted root).
+      LLM_ENDPOINT: http://host.docker.internal:11434/v1
+      DATA_ROOT_DIRECTORY: /workspace/.cognee/.data_storage
+      SYSTEM_ROOT_DIRECTORY: /workspace/.cognee/.cognee_system
+      CACHE_ROOT_DIRECTORY: /workspace/.cognee/.cognee_cache
+      # Set the container's HOME to match the host user's HOME so that
+      # `~`-prefixed paths in memex.toml resolve to the same absolute path
+      # in both the host venv and `docker exec memex-mcp` contexts.
+      HOME: "${HOME}"
+    extra_hosts:
+      # On Linux, Docker does not auto-supply host.docker.internal. This
+      # mapping makes it resolve to the host gateway. macOS / Windows Docker
+      # Desktop already provides the name; the explicit entry is harmless
+      # when redundant and makes the file portable.
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - .:/workspace
+      # Mount the host user's home directory at the same path inside the
+      # container, read-only, so memex.toml's `~/...` paths resolve
+      # consistently in both contexts. Read-only because memex must never
+      # mutate user files outside its own .cognee/ directory.
+      - "${HOME}:${HOME}:ro"
+    # Apply the dict-param monkey-patch and register the FalkorDB adapter
+    # BEFORE invoking the cognee-mcp entry point. Without the patch the
+    # adapter sends `properties` as a dict parameter and FalkorDB rejects
+    # it with "Failed to parse query parameter 'properties' value".
+    # The adapter package's top-level __init__ has no side effect in 0.3.0;
+    # import the register module explicitly.
+    entrypoint:
+      - "python"
+      - "-c"
+      - |
+        import sys; sys.path.insert(0, "/workspace/scripts")
+        import _falkor_patch  # noqa: F401  rewrites dict params → inline maps
+        import cognee_community_hybrid_adapter_falkor.register  # noqa: F401  registers falkor with cognee
+        from src import main_mcp
+        sys.exit(main_mcp())
+    command:
+      - "--transport"
+      - "http"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--path"
+      - "/mcp"
+      - "--no-migration"
+
+networks:
+  memex-net:
+    name: memex-net
+
+volumes:
+  falkor-data:
+    name: memex-falkor-data
